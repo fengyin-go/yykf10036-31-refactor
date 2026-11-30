@@ -77,3 +77,11 @@ npm run dev
 - 后端各业务模块位于 `backend/app/services/`，业务字段及动作由各服务声明。
 - 列表接口统一返回 `{ items, total, page, size }`，动作接口统一返回 `{ ok, message }`。
 - 状态流转只允许在 `app/services` 里改，路由层不做业务判断。
+- 温湿度超限判定统一由 `app/services/env_judgment.py` 持有：环境监测的标注提示与
+  风险防控的触发沿用温湿度联合口径，综合扫描沿用温度单项口径（湿度信号不混入），
+  边界值 15/25°C、40%/60% 本身不判超限。每次判定开具「环境判定兼容回执」，
+  两处办理过程实际采用的观测可经 `/api/cross/env-judgment/receipts` 查回；
+  仪器校正更正观测走 `/api/cross/env-judgment/corrections`，按原观测的复核走
+  `/api/cross/env-judgment/review`，风险记录的措施登记依据走
+  `/api/cross/env-judgment/risk-basis/{risk_id}` 核对。
+- 超限判定与观测更正的回放脚本：`cd backend && .venv/bin/python tests/replay_env_judgment.py`。

@@ -3,7 +3,10 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel
+
 from app.services import SERVICES, service_for
+from app.services import env_judgment
 
 router = APIRouter(prefix="/api/cross", tags=["跨模块协作"])
 
@@ -94,6 +97,70 @@ def cross_risks() -> dict[str, Any]:
         raise HTTPException(404, "风险模块不存在或方法未实现")
     result = rt_svc.check_cross_module_risks()
     return result
+
+
+class ReviewPayload(BaseModel):
+    receipt_id: str
+
+
+class CorrectionPayload(BaseModel):
+    entry_id: int
+    temp: float | None = None
+    humidity: float | None = None
+    reason: str = ""
+
+
+@router.get("/env-judgment/receipts")
+def env_judgment_receipts(process: str | None = None,
+                          entry_id: int | None = None) -> dict[str, Any]:
+    """环境判定兼容回执：查回监测标注与风险触发两处办理过程实际采用的观测。"""
+    return {"receipts": env_judgment.query_receipts(process=process, entry_id=entry_id)}
+
+
+@router.get("/env-judgment/receipts/{receipt_id}")
+def env_judgment_receipt(receipt_id: str) -> dict[str, Any]:
+    """按回执号查回单条环境判定兼容回执。"""
+    receipt = env_judgment.get_receipt(receipt_id)
+    if receipt is None:
+        raise HTTPException(404, f"环境判定兼容回执 {receipt_id} 不存在")
+    return receipt
+
+
+@router.post("/env-judgment/review")
+def env_judgment_review(payload: ReviewPayload) -> dict[str, Any]:
+    """观测复核：监测端接受按原观测发出的复核请求，返回校正结论。"""
+    svc = service_for("environment")
+    if not svc or not hasattr(svc, 'review_receipt'):
+        raise HTTPException(404, "环境模块不存在或方法未实现")
+    review, message = svc.review_receipt(payload.receipt_id)
+    if review is None:
+        raise HTTPException(404, message)
+    return review
+
+
+@router.post("/env-judgment/corrections")
+def env_judgment_correction(payload: CorrectionPayload) -> dict[str, Any]:
+    """仪器校正：监测员补报同一测点同一时段的观测更正。"""
+    svc = service_for("environment")
+    if not svc or not hasattr(svc, 'correct_observation'):
+        raise HTTPException(404, "环境模块不存在或方法未实现")
+    entry, message = svc.correct_observation(
+        payload.entry_id, temp=payload.temp, humidity=payload.humidity, reason=payload.reason)
+    if entry is None:
+        raise HTTPException(404, message)
+    return {"ok": True, "message": message, "entry": entry}
+
+
+@router.get("/env-judgment/risk-basis/{risk_id}")
+def env_judgment_risk_basis(risk_id: int) -> dict[str, Any]:
+    """风险防控用环境判定兼容回执核对措施登记的依据。"""
+    rt_svc = service_for("risk_control")
+    if not rt_svc or not hasattr(rt_svc, 'verify_basis'):
+        raise HTTPException(404, "风险模块不存在或方法未实现")
+    basis = rt_svc.verify_basis(risk_id)
+    if basis is None:
+        raise HTTPException(404, f"防控记录 {risk_id} 不存在或已归档")
+    return basis
 
 
 @router.get("/exhibition-transport/{exhibit_id}")

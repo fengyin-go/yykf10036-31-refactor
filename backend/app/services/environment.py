@@ -2,37 +2,38 @@
 from __future__ import annotations
 from typing import Any
 from app.services.base import BaseModuleService
+from app.services import env_judgment
 from app.store import store
 
 class EnvironmentService(BaseModuleService):
     MODULE = "environment"
-    ENTITY = "\u76d1\u6d4b\u8bb0\u5f55"
-    OPERATION_TERM = "\u786e\u8ba4\u8bb0\u5f55"
-    LIST_FIELDS = ["\u76d1\u6d4b\u533a\u57df", "\u6e29\u5ea6", "\u6e7f\u5ea6", "\u5149\u7167\u5f3a\u5ea6", "\u6c61\u67d3\u7269", "\u76d1\u6d4b\u65e5\u671f", "\u76d1\u6d4b\u72b6\u6001", "\u5907\u6ce8\u8bf4\u660e"]
-    REQUIRED_FIELDS = ["\u76d1\u6d4b\u533a\u57df", "\u6e29\u5ea6", "\u6e7f\u5ea6"]
-    STATUS_ORDER = ["\u8349\u7a3f", "\u5f85\u786e\u8ba4", "\u5df2\u786e\u8ba4", "\u5df2\u5ffd\u7565"]
-    ACTION_RULES = {"\u786e\u8ba4\u8bb0\u5f55": "\u5df2\u786e\u8ba4", "\u6807\u6ce8\u5f02\u5e38": "\u8349\u7a3f", "\u5ffd\u7565\u6ce2\u52a8": "\u5df2\u5ffd\u7565"}
-    NEGATIVE_ACTIONS = ["\u5ffd\u7565\u6ce2\u52a8"]
+    ENTITY = "监测记录"
+    OPERATION_TERM = "确认记录"
+    LIST_FIELDS = ["监测区域", "温度", "湿度", "光照强度", "污染物", "监测日期", "监测状态", "备注说明"]
+    REQUIRED_FIELDS = ["监测区域", "温度", "湿度"]
+    STATUS_ORDER = ["草稿", "待确认", "已确认", "已忽略"]
+    ACTION_RULES = {"确认记录": "已确认", "标注异常": "草稿", "忽略波动": "已忽略"}
+    NEGATIVE_ACTIONS = ["忽略波动"]
 
-    TEMP_LOW = 15.0; TEMP_HIGH = 25.0; HUMIDITY_LOW = 40.0; HUMIDITY_HIGH = 60.0
+    # 超限边界统一由 env_judgment 持有，这里保留别名兼容既有引用
+    TEMP_LOW = env_judgment.TEMP_LOW; TEMP_HIGH = env_judgment.TEMP_HIGH
+    HUMIDITY_LOW = env_judgment.HUMIDITY_LOW; HUMIDITY_HIGH = env_judgment.HUMIDITY_HIGH
 
     def check_threshold(self, entry_id:int) -> dict[str,Any]:
         entry = store.find(self.MODULE, entry_id)
         if entry is None: return {"ok":False,"message":"记录不存在"}
         temp = float(entry.get("温度",0)); humidity = float(entry.get("湿度",0))
-        anomalies = []
-        if temp<self.TEMP_LOW: anomalies.append(f"温度过低({temp}°C<{self.TEMP_LOW}°C)")
-        elif temp>self.TEMP_HIGH: anomalies.append(f"温度过高({temp}°C>{self.TEMP_HIGH}°C)")
-        if humidity<self.HUMIDITY_LOW: anomalies.append(f"湿度过低({humidity}%<{self.HUMIDITY_LOW}%)")
-        elif humidity>self.HUMIDITY_HIGH: anomalies.append(f"湿度过高({humidity}%>{self.HUMIDITY_HIGH}%)")
-        return {"ok":len(anomalies)==0,"anomalies":anomalies,"temp":temp,"humidity":humidity}
+        result = env_judgment.judge(temp, humidity)
+        receipt = env_judgment.issue_receipt(env_judgment.PROCESS_ANNOTATE, entry_id)
+        result["receipt_id"] = receipt["receipt_id"] if receipt else None
+        return result
 
     def get_anomaly_records(self) -> list[dict[str,Any]]:
         rows = store.rows(self.MODULE)
         anomalies = []
         for row in rows:
             temp = float(row.get("温度",0)); humidity = float(row.get("湿度",0))
-            if temp<self.TEMP_LOW or temp>self.TEMP_HIGH or humidity<self.HUMIDITY_LOW or humidity>self.HUMIDITY_HIGH:
+            if env_judgment.over_limit(temp, humidity):
                 anomalies.append(row)
         return anomalies
 
@@ -46,6 +47,32 @@ class EnvironmentService(BaseModuleService):
             latest = records[-1] if records else {}
             result[zone] = {"temp":latest.get("温度"),"humidity":latest.get("湿度"),"records":len(records)}
         return result
+
+    def correct_observation(self, entry_id:int, *, temp:float|None=None,
+                            humidity:float|None=None, reason:str="") -> tuple:
+        """仪器校正：监测员补报同一测点同一时段的观测更正。
+
+        更正会推进观测代次，已开出的判定回执仍登记原观测，
+        风险防控侧按原回执复核时能得到本次校正结论。
+        """
+        entry = store.find(self.MODULE, entry_id)
+        if entry is None: return None, f"{self.ENTITY} {entry_id} 不存在或已归档"
+        if temp is None and humidity is None: return None, "仪器校正需至少提供温度或湿度"
+        with env_judgment.LOCK:
+            revision = int(entry.get("obs_revision",0)) + 1
+            record = {"代次":revision, "原温度":entry.get("温度"), "原湿度":entry.get("湿度"), "说明":reason}
+            if temp is not None: entry["温度"] = str(temp)
+            if humidity is not None: entry["湿度"] = str(humidity)
+            record["新温度"] = entry["温度"]; record["新湿度"] = entry["湿度"]
+            entry["obs_revision"] = revision
+            entry.setdefault("校正记录", []).append(record)
+        return entry, f"{self.ENTITY} {entry_id} 观测已更正（第{revision}代仪器校正）"
+
+    def review_receipt(self, receipt_id:str) -> tuple:
+        """监测端接受按原观测发出的复核请求，返回校正结论。"""
+        review = env_judgment.review_receipt(receipt_id)
+        if review is None: return None, f"环境判定兼容回执 {receipt_id} 不存在或监测记录已归档"
+        return review, "复核完成"
 
     def run_action(self, entry_id:int, action:str) -> tuple:
         entry = store.find(self.MODULE, entry_id)
